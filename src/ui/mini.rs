@@ -566,6 +566,8 @@ pub struct Mini {
     full_ex_style: Option<i32>,
     /// The card's lyrics button is on: its body is the lyrics.
     lyrics: bool,
+    /// Use Now playing's translations in the pill and card.
+    pub translation: bool,
     /// In lyrics mode, the card's top bar and player controls hide until it's pointed at.
     pub lyrics_autohide: bool,
     /// A two-finger swipe over it moves it to a screen corner, instead of scrolling.
@@ -589,11 +591,7 @@ pub struct Mini {
     pill_lyric_view: super::karaoke::View,
     /// The frame key that pill view was laid out for.
     pill_lyric_key: u64,
-    /// The full lyrics the pill shows, credits cleared, for that song and source.
-    pill_lyric_lines: Option<crate::lyrics::Lyrics>,
-    /// Which of those lines sing their romanization in place of the lyric.
-    pill_lyric_romanized: Vec<bool>,
-    /// The line being sung's block height, for the pill's one-line window.
+    /// How much of the line being sung the pill shows: all of it when it fits, else a row.
     pill_lyric_h: f32,
     /// The pill has the line being sung to show right now.
     pill_lyric_live: bool,
@@ -601,8 +599,6 @@ pub struct Mini {
     lyric_view: super::karaoke::View,
     /// The frame key that view was laid out for, so another song starts afresh.
     lyric_key: u64,
-    /// The full lyrics the card shows, credits cleared, for that song and source.
-    lyric_lines: Option<crate::lyrics::Lyrics>,
     /// The line being sung's block height, for the card's one-line window.
     lyric_h: f32,
     /// When the right-edge volume hint last showed (app time, s).
@@ -687,6 +683,7 @@ impl Mini {
             all_spaces: get("mini_all_spaces").is_none_or(|v| v == "1"),
             pinned: get("mini_pinned").map_or(PINNED_BY_DEFAULT, |v| v == "1"),
             lyrics: get("mini_lyrics").is_some_and(|v| v == "1"),
+            translation: get("mini_translation").is_some_and(|v| v == "1"),
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
             swipe_to_corner: get("mini_swipe_to_corner").is_some_and(|v| v == "1"),
             cover_bg: get("mini_cover_bg").is_none_or(|v| v == "1"),
@@ -698,13 +695,10 @@ impl Mini {
             cover_tex: None,
             pill_lyric_view: Default::default(),
             pill_lyric_key: 0,
-            pill_lyric_lines: None,
-            pill_lyric_romanized: Vec::new(),
             pill_lyric_h: 0.0,
             pill_lyric_live: false,
             lyric_view: Default::default(),
             lyric_key: 0,
-            lyric_lines: None,
             lyric_h: 0.0,
             volume_at: f64::NEG_INFINITY,
             chrome_at: f64::NEG_INFINITY,
@@ -887,6 +881,7 @@ impl Mini {
         #[cfg(any(target_os = "macos", windows))]
         storage.set_string("mini_all_spaces", if self.all_spaces { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics", if self.lyrics { "1" } else { "0" }.into());
+        storage.set_string("mini_translation", if self.translation { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics_autohide", if self.lyrics_autohide { "1" } else { "0" }.into());
         storage.set_string("mini_swipe_to_corner", if self.swipe_to_corner { "1" } else { "0" }.into());
         storage.set_string("mini_cover_bg", if self.cover_bg { "1" } else { "0" }.into());
@@ -936,6 +931,13 @@ impl Mini {
     /// Its lyrics button is on: the card's body, or the pill's line, is the lyrics.
     pub fn lyrics_on(&self) -> bool {
         self.lyrics
+    }
+
+    /// Called every frame, as the full window's lyrics are: the card's and the pill's lyric
+    /// glows go once they aren't drawn (the full window is back, or the lyrics are off).
+    pub fn release_hidden(&mut self, pass: u64) {
+        self.lyric_view.release_hidden(pass);
+        self.pill_lyric_view.release_hidden(pass);
     }
 
     /// The strip is showing (not mid-switch).
@@ -1267,8 +1269,11 @@ impl Mini {
                     }
                     self.switch = None;
                     self.shown_at = now;
-                    // Shown again with the fade-in's first frame.
-                    if self.cloaked {
+                    // Shown again with the fade-in's first frame; the pill a frame later (the
+                    // check above), drawn and clipped by then.
+                    if to_mini && pill_now() {
+                        ctx.request_repaint();
+                    } else if self.cloaked {
                         self.cloaked = false;
                         crate::fullscreen::set_cloaked(false);
                     }
@@ -1382,11 +1387,10 @@ impl Mini {
         }
         if pill_now() {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(!to_mini && !titlebar::custom()));
-            // Hidden first: the frame comes back at once, the size a frame or two later.
-            if !to_mini {
-                self.cloaked = true;
-                crate::fullscreen::set_cloaked(true);
-            }
+            // Hidden first: the frame comes back at once, the size a frame or two later; and
+            // on the way in, the window has the pill's size before it's clipped to the pill.
+            self.cloaked = true;
+            crate::fullscreen::set_cloaked(true);
             self.shape = None;
             crate::fullscreen::set_window_shape(None);
         }
@@ -1518,7 +1522,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let pad = 12.0;
     let art = Rect::from_min_size(r.min + Vec2::splat(pad), Vec2::splat(r.height() - 2.0 * pad - 4.0));
     match &track {
-        Some(t) => paint_cover(ui, art, &t.thumbs, theme::thumb_radius() + 1.0, 1.0),
+        Some(t) => cover(ui, "mini-bar", art, t, theme::thumb_radius() + 1.0),
         None => {
             ui.painter().rect_filled(art, theme::thumb_radius() + 1.0, theme::glass_panel(0.08));
             icon_at(ui, art.center(), icon::MUSIC, 28.0, theme::text_faint());
@@ -1724,7 +1728,7 @@ fn up_next_list(app: &mut App, ui: &mut Ui, area: Rect) {
                 ui.painter().rect_filled(rect, 6.0, theme::glass(0.08));
             }
             let art = Rect::from_min_size(rect.min + Vec2::splat(4.0), Vec2::splat(UP_NEXT_ROW - 8.0));
-            paint_cover(ui, art, &t.thumbs, theme::thumb_radius(), 1.0);
+            widgets::paint_song_cover(ui, art, t, theme::thumb_radius());
             let (x, w) = (art.right() + 10.0, rect.right() - art.right() - 16.0);
             let artists = t.artist_line();
             text_at(ui, pos2(x, rect.top() + 4.0), &t.title, theme::semibold(12.5), theme::text(), w);
@@ -1861,7 +1865,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
                 let sharp = if app.mini.cover_tex.is_some() { 1.0 - blur } else { 1.0 };
                 if sharp > 0.001 {
                     let tint = if theme::light() { Color32::from_gray(224) } else { Color32::from_gray(140) };
-                    widgets::paint_cover_fill(&art, card, &t.thumbs, tint.gamma_multiply(sharp));
+                    widgets::paint_song_cover_fill(&art, card, t, tint.gamma_multiply(sharp));
                 }
                 let scrim = if theme::light() { theme::with_alpha(Color32::WHITE, 0.5) } else { theme::shade(0.3) };
                 ui.painter().rect_filled(rect, radius, scrim);
@@ -1920,7 +1924,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     }
     let art = Rect::from_center_size(c, Vec2::splat(32.0));
     match track {
-        Some(t) => paint_cover(ui, art, &t.thumbs, 16.0, 1.0),
+        Some(t) => cover(ui, "mini-round", art, t, 16.0),
         None => {
             ui.painter().rect_filled(art, 16.0, theme::glass_panel(0.08));
             icon_at(ui, c, icon::MUSIC, 15.0, theme::text_faint());
@@ -2085,6 +2089,20 @@ fn credit_link(ui: &Ui, pos: Pos2, text: &str, url: &str, font: egui::FontId, co
     widgets::tip_if_elided(ui, r, &g, text);
 }
 
+/// The pill has room for one line. Keep its usual romanization or original wherever
+/// the source has no translation. Translated words have no timing of their own.
+fn pill_lines<'a>(roman: &mut [Option<super::karaoke::Roman<'a>>], trans: &[Option<&'a str>]) {
+    for (line, translation) in roman.iter_mut().zip(trans) {
+        if let Some(text) = translation.filter(|t| !t.trim().is_empty()) {
+            *line = Some(super::karaoke::Roman::Text(text));
+        }
+    }
+}
+
+fn mini_translates(app: &App, lyrics: &crate::lyrics::Lyrics) -> bool {
+    app.mini.translation && app.show_trans && !app.lyric_prefs.skips_translation(lyrics.language.as_deref())
+}
+
 /// The pill's lyric line: Lucid's look and word sweep, always, whatever theme the rest of
 /// the app uses. It gets the whole lyrics set so its normal scroll rolls the next line in.
 fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
@@ -2110,9 +2128,11 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         app.mini.pill_lyric_live = false;
         return;
     }
-    // The pill has room for one row: with romanization on, it is sung in place of the
-    // line (#769).
-    let (roman, _) = super::nowplaying::decorations(app.show_roman, false, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+    let translate = mini_translates(app, lyrics);
+    let (mut roman, trans) = super::nowplaying::decorations(app.show_roman, translate, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+    if translate {
+        pill_lines(&mut roman, &trans);
+    }
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2123,16 +2143,11 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         super::nowplaying::hash_roman(&roman, &mut h);
         h.finish()
     };
-    if app.mini.pill_lyric_key != key || app.mini.pill_lyric_lines.is_none() {
+    if app.mini.pill_lyric_key != key {
         app.mini.pill_lyric_key = key;
         app.mini.pill_lyric_view.reset();
         app.mini.pill_lyric_h = 0.0;
-        // Keep the songwriters and Unison credit: the renderer appends them after the
-        // last line, and the lyrics must carry their attribution here too.
-        let (lines, flags) = romanized(lyrics, &roman);
-        (app.mini.pill_lyric_lines, app.mini.pill_lyric_romanized) = (Some(lines), flags);
     }
-    let full = app.mini.pill_lyric_lines.as_ref().expect("the pill's lyrics were cached above");
     let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
     let band_h = ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2);
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
@@ -2140,11 +2155,11 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     line_ui.set_clip_rect(band.intersect(area).intersect(clip));
     let lucid = crate::preset::get("lucid");
     let frame = super::karaoke::Frame {
-        lyrics: full,
+        lyrics,
         key,
-        roman: Vec::new(),
+        roman,
         trans: Vec::new(),
-        romanized: &app.mini.pill_lyric_romanized,
+        roman_only: true,
         t,
         playing,
         now,
@@ -2182,54 +2197,6 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     app.mini.pill_lyric_live = true;
 }
 
-/// The lyrics with each line's romanization sung in its place: its own timing when it
-/// has one, else its words spread over the line's time (a line sung word by word) or
-/// swept across the line. With it, which lines were swapped, to keep those in the app
-/// font rather than the lyrics font.
-fn romanized(lyrics: &crate::lyrics::Lyrics, roman: &[Option<super::karaoke::Roman<'_>>]) -> (crate::lyrics::Lyrics, Vec<bool>) {
-    let mut out = lyrics.clone();
-    let mut swapped = vec![false; out.lines.len()];
-    for ((line, r), swapped) in out.lines.iter_mut().zip(roman).zip(&mut swapped) {
-        match r {
-            Some(super::karaoke::Roman::Timed(parts, text)) => (line.text, line.parts) = ((*text).to_owned(), parts.to_vec()),
-            // A blank romanization keeps the lyric it would replace.
-            Some(super::karaoke::Roman::Text(text)) if !text.trim().is_empty() => {
-                // Word by word, a romanization that wraps rolls the pill on to its next
-                // row only once the first is sung.
-                let parts = if line.parts.is_empty() { Vec::new() } else { spread(text, line.start, line.dur) };
-                (line.text, line.parts) = ((*text).to_owned(), parts);
-            }
-            Some(super::karaoke::Roman::Text(_)) | None => continue,
-        }
-        *swapped = true;
-    }
-    (out, swapped)
-}
-
-/// `text`'s words as parts sharing `dur` from `start` by their length. Spaces take no
-/// time: they go with the word before them (or, at the start, the first word).
-fn spread(text: &str, start: i32, dur: i32) -> Vec<crate::lyrics::Part> {
-    let mut words: Vec<String> = Vec::new();
-    for w in text.split_inclusive(char::is_whitespace) {
-        match words.last_mut() {
-            Some(last) if w.trim().is_empty() || last.trim().is_empty() => last.push_str(w),
-            _ => words.push(w.to_owned()),
-        }
-    }
-    let weight = |w: &str| w.trim().chars().count() as i64;
-    let total: i64 = words.iter().map(|w| weight(w)).sum();
-    let at = |done: i64| start + (dur.max(0) as i64 * done / total.max(1)) as i32;
-    let mut done = 0;
-    words
-        .into_iter()
-        .map(|w| {
-            let from = at(done);
-            done += weight(&w);
-            crate::lyrics::Part { start: from, dur: at(done) - from, text: w, bg: false }
-        })
-        .collect()
-}
-
 /// The card's lyrics: the line being sung (and, with the chrome hidden, the lines around
 /// it), drawn by the same renderer Now playing uses so its word-by-word sweep is kept.
 fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
@@ -2249,8 +2216,8 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         app.mini.lyric_h = 0.0;
         return message(ui, crate::tr!("player-lyrics-unsynced"));
     }
-    // The card shows romanization under the line, as Now playing does (#769).
-    let (roman, _) = super::nowplaying::decorations(app.show_roman, false, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+    let translate = mini_translates(app, lyrics);
+    let (roman, trans) = super::nowplaying::decorations(app.show_roman, translate, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2260,17 +2227,17 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         lyrics.unison.hash(&mut h);
         app.theme_id.hash(&mut h);
         app.lyric_prefs.look.hash(&mut h);
+        // An installed theme replaced by a newer version keeps its id, not its place.
+        std::ptr::from_ref(app.lyric_prefs.style(app.look())).hash(&mut h);
+        app.roman_only.hash(&mut h);
         super::nowplaying::hash_roman(&roman, &mut h);
+        trans.hash(&mut h);
         h.finish()
     };
-    if app.mini.lyric_key != key || app.mini.lyric_lines.is_none() {
+    if app.mini.lyric_key != key {
         app.mini.lyric_key = key;
         app.mini.lyric_view.reset();
-        // Keep the songwriters and Unison credit: the renderer appends them after the
-        // last line, and the lyrics must carry their attribution here too.
-        app.mini.lyric_lines = Some(lyrics.clone());
     }
-    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     let playing = app.playing();
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
@@ -2290,11 +2257,11 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     line_ui.set_clip_rect(band.intersect(area));
     let frame = super::karaoke::Frame {
-        lyrics: full,
+        lyrics,
         key,
         roman,
-        trans: Vec::new(),
-        romanized: &[],
+        trans,
+        roman_only: app.roman_only,
         t,
         playing,
         now,
@@ -2330,7 +2297,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
+        let at = s + off + app.audio.status.lyric_latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
@@ -2512,7 +2479,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     // The cover, title, artists, album and rating controls.
     let art = Rect::from_min_size(pos2(l, top + 60.0), Vec2::splat(68.0));
     match &track {
-        Some(t) => paint_cover(ui, art, &t.thumbs, theme::thumb_radius() + 4.0, 1.0),
+        Some(t) => cover(ui, "mini", art, t, theme::thumb_radius() + 4.0),
         None => {
             ui.painter().rect_filled(art, theme::thumb_radius() + 4.0, theme::glass_panel(0.08));
             icon_at(ui, art.center(), icon::MUSIC, 26.0, theme::text_faint());
@@ -2921,7 +2888,7 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
             let fit = vec2(16.0, 9.0) * (r.width() / 16.0).min(r.height() / 9.0);
             super::nowplaying::video_placeholder(ui, Rect::from_center_size(r.center(), fit), v, 0.0);
         }
-        (None, None, Some(t)) => paint_cover(ui, Rect::from_center_size(r.center(), Vec2::splat(r.height() - 24.0)), &t.thumbs, theme::thumb_radius() + 2.0, 1.0),
+        (None, None, Some(t)) => cover(ui, "pip", Rect::from_center_size(r.center(), Vec2::splat(r.height() - 24.0)), t, theme::thumb_radius() + 2.0),
         (None, None, None) => icon_at(ui, r.center(), icon::MUSIC, 32.0, theme::text_faint()),
     }
 
@@ -3009,6 +2976,12 @@ fn close_window(app: &mut App, ctx: &egui::Context) {
 }
 
 /// The song's length in seconds: its stream's, else what it's listed with, else 0.
+/// The song's cover at `art`, dissolving from the last song's (see [`super::cover_fade`]).
+fn cover(ui: &mut Ui, place: &str, art: Rect, t: &crate::model::Track, radius: f32) {
+    let px = (art.width() * ui.ctx().pixels_per_point()) as u32;
+    super::cover_fade::show(ui, place, t, |ui, t| widgets::paint_song_cover_shown(ui, art, t, radius, px));
+}
+
 fn song_length(app: &App, track: Option<&crate::model::Track>) -> f32 {
     app.audio.status.duration().map(|d| d.as_secs_f32()).or(track.and_then(|t| t.duration).map(|d| d as f32)).unwrap_or(0.0)
 }
@@ -3060,6 +3033,14 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pill_falls_back_to_romanization_or_original_per_line() {
+        use super::super::karaoke::Roman;
+        let mut lines = [Some(Roman::Text("asa")), Some(Roman::Text("yoru")), None, None];
+        pill_lines(&mut lines, &[Some("morning"), None, Some(" "), Some("wind")]);
+        assert_eq!(lines.map(|line| line.map(Roman::text)), [Some("morning"), Some("yoru"), None, Some("wind")]);
+    }
 
     fn playlist_card(id: &str, title: &str) -> crate::model::Card {
         crate::model::Card {
@@ -3165,44 +3146,6 @@ mod tests {
         track.id.clear();
         assert_eq!(display_text(None, &mut buf), (crate::tr!("player-nothing-playing"), ""));
         assert_eq!(display_text(Some(&track), &mut buf), ("Updated", ""));
-    }
-
-    #[test]
-    fn pill_sings_the_romanization_in_place_of_the_line() {
-        use crate::lyrics::{Line, Lyrics, Part, Provider, Sync};
-        let part = |start, text: &str| Part { start, dur: 400, text: text.to_owned(), bg: false };
-        let lines = vec![
-            // Shipped with its own timing.
-            Line { start: 0, dur: 800, text: "君に".into(), parts: vec![part(0, "君"), part(400, "に")], romanization: Some("kimi ni".into()), timed_roman: vec![part(0, "kimi "), part(400, "ni")], ..Default::default() },
-            // Only the translation service's, untimed.
-            Line { start: 1000, dur: 800, text: "会いたい".into(), parts: vec![part(1000, "会い"), part(1400, "たい")], ..Default::default() },
-            Line { start: 2000, dur: 800, text: "hello".into(), parts: vec![part(2000, "hello")], ..Default::default() },
-        ];
-        let lyrics = Lyrics { lines, sync: Sync::Word, provider: Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
-        let extras = crate::translate::Extras { roman: vec![None, Some("ai tai".into()), Some("hello".into())], trans: vec![], lines_hash: 0 };
-        let extras = ("v".to_owned(), Provider::BLyricsRich.key().to_owned(), "en".to_owned(), extras);
-        let (roman, _) = super::super::nowplaying::decorations(true, false, "en", Some(&extras), "v", &lyrics);
-        let (out, swapped) = romanized(&lyrics, &roman);
-        // Those lines keep the app font, not the lyrics font.
-        assert_eq!(swapped, [true, true, false]);
-        assert_eq!(out.lines[0].text, "kimi ni");
-        assert_eq!(out.lines[0].parts, lyrics.lines[0].timed_roman);
-        assert_eq!(out.lines[1].text, "ai tai");
-        // An untimed romanization's words share the line's time by their length.
-        let spread = |start, dur, text: &str| Part { start, dur, text: text.to_owned(), bg: false };
-        assert_eq!(out.lines[1].parts, vec![spread(1000, 320, "ai "), spread(1320, 480, "tai")]);
-        assert_eq!(out.lines[2], lyrics.lines[2]);
-        // Switched off, the pill sings the lyrics as they are.
-        let (roman, _) = super::super::nowplaying::decorations(false, false, "en", Some(&extras), "v", &lyrics);
-        let (out, swapped) = romanized(&lyrics, &roman);
-        assert_eq!(out.lines, lyrics.lines);
-        assert_eq!(swapped, [false, false, false]);
-    }
-
-    #[test]
-    fn spread_romanization_spaces_take_no_singing_time() {
-        let part = |start, dur, text: &str| crate::lyrics::Part { start, dur, text: text.to_owned(), bg: false };
-        assert_eq!(spread(" ai  tai", 0, 500), vec![part(0, 200, " ai  "), part(200, 300, "tai")]);
     }
 
     #[test]
@@ -3544,6 +3487,8 @@ mod tests {
         // background starts slightly blurred and mostly visible.
         let m = Mini::load(|_| None);
         assert!(m.lyrics_autohide && m.cover_bg && !m.pill_extended);
+        assert!(!m.translation);
+        assert!(Mini::load(|k| (k == "mini_translation").then(|| "1".to_owned())).translation);
         #[cfg(any(target_os = "macos", windows))]
         {
             assert!(m.all_spaces);
